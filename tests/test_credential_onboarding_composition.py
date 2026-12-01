@@ -178,7 +178,9 @@ class Phase88FrozenProductionScope(unittest.TestCase):
         def git(*args):
             return subprocess.check_output(["git", *args], cwd=root).decode().strip()
 
-        self.assertEqual(git("branch", "--show-current"), "nayeon-v1")
+        from tests.phase9_memory_scope_migration import assert_checkpoint_branch
+
+        assert_checkpoint_branch(self, git("branch", "--show-current"))
         self.assertEqual(git("cat-file", "-t", tag), "tag")
         self.assertEqual(git("rev-parse", tag + "^{commit}"), sealed)
         tracked = set(git("ls-tree", "-r", "--name-only", tag, "--", "nayeon").splitlines())

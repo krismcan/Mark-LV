@@ -62,6 +62,11 @@ def candidate(state="COMPLETE_UNSTAGED", *, transform=None, stage_paths=None,
         if baseline.get(path) != ("100644", oid) or raw_blob_oid(raw) != oid:
             raise AssertionError("Immutable BYOK B historical preimage changed")
         byok_historical[path] = raw
+    from tests import phase9_memory_scope_migration as memory
+    later_modified = {
+        path: memory.verified_fixture_blob(actual_git, scope.PROTECTED, baseline, path)
+        for path in (memory.MODIFIED & set(baseline)) - MODIFIED
+    }
     data = {p: ("# 833 synthetic candidate " + p + "\n").encode() for p in ADDED | MODIFIED}
     data[scope.SELF] = b'{"tests/phase_8_33_scope_migration.py": "' + b"0" * 64 + b'",}\n'
     if state == "LEGACY":
@@ -130,6 +135,8 @@ def candidate(state="COMPLETE_UNSTAGED", *, transform=None, stage_paths=None,
         def frozen_reader(path):
             if path in byok_historical:
                 return byok_historical[path]
+            if path in later_modified:
+                return later_modified[path]
             return historical_a02 if path == a02 else original_frozen_reader(path)
         guards.enter_context(mock.patch.object(
             scope, "_raw_frozen_disk", side_effect=frozen_reader))

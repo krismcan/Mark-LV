@@ -435,7 +435,9 @@ def git(*args):
 
 class Phase83ScopeGuards(unittest.TestCase):
     def test_exact_new_production_delta_and_every_preexisting_file_frozen(self):
-        self.assertEqual(git("branch", "--show-current").decode().strip(), "nayeon-v1")
+        from tests.phase9_memory_scope_migration import assert_checkpoint_branch
+
+        assert_checkpoint_branch(self, git("branch", "--show-current").decode().strip())
         # The protected starting checkpoint remains an ancestor across seals.
         self.assertEqual(git("merge-base", START, "HEAD").decode().strip(), START)
         self.assertEqual(git("cat-file", "-t", TAG).decode().strip(), "tag")

@@ -15,6 +15,7 @@ from unittest import mock
 
 from tests import phase8_byok_b_scope_migration as gate
 from tests import phase8_byok_scope_migration as historical
+from tests import phase9_memory_scope_migration as memory
 
 STATES = ("COMPLETE_UNSTAGED", "EXACT_STAGED", "EXACT_CHILD")
 RAW = ("diff", "--no-renames", "--raw", "--no-abbrev", "-z")
@@ -24,7 +25,21 @@ CHILD = "e" * 40
 @lru_cache(maxsize=None)
 def sealed_bytes(path):
     # Cache only immutable fixture blobs, never a successful admission.
-    return gate._git("show", gate.PARENT + ":" + path)
+    return memory.verified_fixture_blob(gate._git, gate.PARENT, sealed_a_tree(), path)
+
+
+@lru_cache(maxsize=1)
+def sealed_a_tree():
+    if memory._commit(gate.PARENT)[0] != gate.PARENT_TREE:
+        raise AssertionError("Immutable BYOK A fixture tree changed")
+    return memory._tree(gate.PARENT_TREE)
+
+
+@lru_cache(maxsize=1)
+def sealed_b_candidate_blobs():
+    sealed = memory._sealed_b_tree()
+    return {path: memory.verified_fixture_blob(gate._git, memory.B_COMMIT, sealed, path)
+            for path in gate.ENVELOPE}
 
 
 def inventory(entries, *, index=False):
@@ -51,32 +66,7 @@ def candidate(state="COMPLETE_UNSTAGED", *, transform=None, stage_paths=None,
     """Exercise real parsers, static source pins and seals with fake current Git."""
     actual = gate.prior._git
     baseline = gate.prior._tree(gate.PARENT)
-    data = {p: gate._disk(p) for p in gate.ENVELOPE}
-    # The host-protected CURRENT_STATE is the only intentionally unfinished
-    # candidate file. Synthesize ONLY its already SHA-pinned intended bytes,
-    # from the independently reviewed static design checkpoint, in memory.
-    # The live real-Git admission below never receives this substitution.
-    state_path = ".codex/CURRENT_STATE.md"
-    design = data["docs/phase8_first_run_connection_ui_design.md"]
-    fenced = re.search(rb"(?s)\x60\x60\x60text\r?\n(.*?)\r?\n\x60\x60\x60", design)
-    if fenced is None:
-        raise AssertionError("Missing reviewed checkpoint prefix")
-    prefix = fenced.group(1).replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-    raw_state = data[state_path]
-    current_hash = hashlib.sha256(raw_state).hexdigest()
-    # Before the separately approved host write, synthesize the single
-    # pinned final image from the exact sealed original preimage. Afterwards,
-    # use the actual final bytes unchanged. All other states fail closed.
-    original_preimage_pin = "9a81ed97ce49c524acd48bc5f3d3ad3fdf73e3b9493d227be61d26690817b8fa"
-    if current_hash == original_preimage_pin:
-        planned_state = prefix + b"\r\n\r\n" + raw_state
-    elif current_hash == gate.CANDIDATE_SHA256[state_path]:
-        planned_state = raw_state
-    else:
-        raise AssertionError("Unapproved CURRENT_STATE preimage in synthetic fixture")
-    if hashlib.sha256(planned_state).hexdigest() != gate.CANDIDATE_SHA256[state_path]:
-        raise AssertionError("Planned checkpoint not equal to literal B pin")
-    data[state_path] = planned_state
+    data = sealed_b_candidate_blobs()
     expected = dict(baseline)
     expected.update({p: ("100644", gate.prior._blob(b)) for p, b in data.items()})
     head = CHILD if state == "EXACT_CHILD" else gate.PARENT

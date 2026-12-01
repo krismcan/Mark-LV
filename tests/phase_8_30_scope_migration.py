@@ -70,7 +70,7 @@ OWNER_ALLOWED_IMPORTS = {
 def _git(*args: str) -> bytes:
     try:
         return subprocess.check_output(
-            ["git", *args], cwd=ROOT, stderr=subprocess.DEVNULL, timeout=20
+            ["git", "--no-optional-locks", *args], cwd=ROOT, stderr=subprocess.DEVNULL, timeout=20
         )
     except (subprocess.SubprocessError, OSError):
         raise AssertionError("Unable to verify exact Git snapshot") from None
@@ -367,7 +367,9 @@ def approved_830_scope(actual: set[str]) -> set[str]:
                 "COMPLETE_UNSTAGED", "EXACT_STAGED", "EXACT_CHILD"}:
             raise AssertionError("Unadmitted 8.36 production projection")
         projected = projected - {review_path}
-    return _project_837_draft_sources(projected)
+    from tests.phase9_memory_scope_migration import project_memory_sources
+
+    return project_memory_sources(_project_837_draft_sources(projected))
 
 
 def approved_830_files(actual: set[str]) -> set[str]:
@@ -402,7 +404,9 @@ def approved_830_files(actual: set[str]) -> set[str]:
                 "COMPLETE_UNSTAGED", "EXACT_STAGED", "EXACT_CHILD"}:
             raise AssertionError("Unadmitted 8.36 production projection")
         projected = projected - {review_path}
-    return _project_837_draft_sources(projected)
+    from tests.phase9_memory_scope_migration import project_memory_sources
+
+    return project_memory_sources(_project_837_draft_sources(projected))
 
 
 def _assert_exact_config_imports(relative: str) -> None:

@@ -525,6 +525,8 @@ def snapshot(state="COMPLETE_UNSTAGED", *, stage_paths=None, parent=None, merge=
     def git(*args):
         if args == ("rev-parse", "HEAD"):
             return (head + "\n").encode()
+        if args == ("branch", "--show-current"):
+            return b"nayeon-v1\n"
         seal_data = synthetic_seal_git(args)
         if seal_data is not None:
             return seal_data
@@ -580,8 +582,10 @@ def snapshot(state="COMPLETE_UNSTAGED", *, stage_paths=None, parent=None, merge=
     # only the later B-modified sealed preimages for that reader too, while
     # binding each byte string to the authentic 8.32 immutable tree.
     from tests import phase8_byok_b_scope_migration as byok_b
+    from tests import phase9_memory_scope_migration as memory
     later_modified = {}
-    for path in (byok_b.MODIFIED & set(base)) - scope.ENVELOPE:
+    replay = (byok_b.MODIFIED | memory.MODIFIED) & set(base)
+    for path in replay - scope.ENVELOPE:
         raw = actual("show", sealed + ":" + path)
         ref = ("100644", raw_blob_oid(raw))
         if sealed_tree.get(path) != ref or base[path] != ref:
@@ -659,6 +663,28 @@ class Phase832ScopeIntegrityTests(unittest.TestCase):
         for state in ("COMPLETE_UNSTAGED", "EXACT_STAGED", "EXACT_CHILD"):
             with self.subTest(state=state), snapshot(state):
                 self.assertEqual(scope._assert_832_historical(), state)
+
+    def test_historical_snapshot_branch_is_explicit_and_wrong_branch_is_refused(self):
+        branch = ("branch", "--show-current")
+        with mock.patch.object(prior, "_git", wraps=prior._git) as checkout_git, snapshot():
+            self.assertEqual(scope._git(*branch), b"nayeon-v1\n")
+            self.assertNotIn(mock.call(*branch), checkout_git.call_args_list)
+
+            historical_git = prior._git
+
+            def wrong_branch(*args):
+                if args == branch:
+                    return b"review-only\n"
+                return historical_git(*args)
+
+            with mock.patch.object(prior, "_git", side_effect=wrong_branch) as injected:
+                with self.assertRaisesRegex(AssertionError, "^Wrong production branch$"):
+                    scope._assert_832_historical()
+            self.assertEqual(injected.call_args_list, [
+                mock.call("rev-parse", "--show-object-format"),
+                mock.call("rev-parse", "HEAD"),
+                mock.call(*branch),
+            ])
 
     def test_partial_staging_of_each_path_and_nearly_complete_refused(self):
         for path in scope.ENVELOPE:

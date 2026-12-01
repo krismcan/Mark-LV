@@ -239,7 +239,9 @@ class PresentationBoundaryTests(unittest.TestCase):
     def test_protected_checkpoint_branch_tag_and_exact_production_scope(self):
         # The protected starting checkpoint remains an ancestor across seals.
         self.assertEqual(git("merge-base", STARTING_HEAD, "HEAD").decode().strip(), STARTING_HEAD)
-        self.assertEqual(git("branch", "--show-current").decode().strip(), "nayeon-v1")
+        from tests.phase9_memory_scope_migration import assert_checkpoint_branch
+
+        assert_checkpoint_branch(self, git("branch", "--show-current").decode().strip())
         self.assertEqual(git("rev-parse", TAG + "^{commit}").decode().strip(), CHECKPOINT)
         changed = set(git("diff", "--name-only", CHECKPOINT, "--", "nayeon").decode().splitlines())
         untracked = set(git("ls-files", "--others", "--exclude-standard", "--", "nayeon").decode().splitlines())

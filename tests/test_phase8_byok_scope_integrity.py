@@ -20,11 +20,18 @@ def historical_a_candidate():
     sealed = "4110fa69849f8127a325f9a9001284cd1bd3a59c"
     actual = old._git
     tree = old._tree(sealed)
-    data = {p: actual("show", sealed + ":" + p) for p in gate.ENVELOPE}
+    from tests.phase9_memory_scope_migration import verified_fixture_blob
+    from tests.test_phase8_byok_b_scope_integrity import sealed_a_tree
+
+    if tree != sealed_a_tree():
+        raise AssertionError("Immutable BYOK A replay inventory changed")
+    data = {p: verified_fixture_blob(actual, sealed, tree, p) for p in gate.ENVELOPE}
 
     def git(*args):
         if args == ("rev-parse", "HEAD"):
             return (sealed + "\n").encode()
+        if args == ("branch", "--show-current"):
+            return b"nayeon-v1\n"
         if args == ("ls-files", "--stage", "-z"):
             return b"".join(f"{m} {o} 0\t{p}".encode() + b"\0"
                             for p, (m, o) in sorted(tree.items()))
@@ -40,7 +47,7 @@ def historical_a_candidate():
         stack.enter_context(mock.patch.object(old, "_git", side_effect=git))
         stack.enter_context(mock.patch.object(gate, "_disk", side_effect=data.__getitem__))
         stack.enter_context(mock.patch.object(old, "_frozen",
-            side_effect=lambda p: actual("show", sealed + ":" + p)))
+            side_effect=lambda p: verified_fixture_blob(actual, sealed, tree, p)))
         stack.enter_context(mock.patch.object(gate, "assert_byok_integrity",
                                              gate._assert_byok_historical))
         yield
@@ -92,10 +99,30 @@ class ExactBYOKScopeTests(unittest.TestCase):
         end=b"    def test_historical_tag_cannot_be_replaced(self):"
         self.assertEqual(old_source.count(start), 1)
         self.assertEqual(new_source.count(start), 1)
-        old_head,old_body=old_source.split(start,1)
-        new_head,new_body=new_source.split(start,1)
-        self.assertEqual(old_head,new_head)
-        self.assertEqual(old_body.split(end,1)[1],new_body.split(end,1)[1])
+        from tests import phase9_memory_scope_migration as memory
+
+        sealed_b = memory.verified_fixture_blob(
+            gate._git, memory.B_COMMIT, memory._sealed_b_tree(),
+            "tests/test_phase_836_scope_integrity.py")
+        self.assertEqual(sealed_b.count(start), 1)
+        old_head, old_body = old_source.split(start, 1)
+        b_head, b_body = sealed_b.split(start, 1)
+        new_head, new_body = new_source.split(start, 1)
+        self.assertEqual(old_head, b_head)
+        self.assertEqual(old_body.split(end, 1)[1], b_body.split(end, 1)[1])
+        self.assertEqual(b_head.split(b"@lru_cache", 1)[0],
+                         new_head.split(b"@lru_cache", 1)[0])
+        sealed_fixture = b_head.split(b"@contextmanager", 1)[1]
+        fixture_head = b'            return (sealed + "\\n").encode()\n'
+        historical_branch = (
+            b'        if args == ("branch", "--show-current"):\n'
+            b'            return b"nayeon-v1\\n"\n'
+        )
+        self.assertEqual(sealed_fixture.count(fixture_head), 1)
+        expected_fixture = sealed_fixture.replace(
+            fixture_head, fixture_head + historical_branch, 1)
+        self.assertEqual(new_head.split(b"@contextmanager", 1)[1], expected_fixture)
+        self.assertEqual(b_body.split(end, 1)[1], new_body.split(end, 1)[1])
         test=Phase836IntegrityTests("test_live_candidate_requires_exact_current_topology")
         test.setUp()
         try:

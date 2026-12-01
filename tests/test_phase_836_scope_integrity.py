@@ -15,10 +15,24 @@ from unittest import mock
 from tests import phase_8_36_scope_migration as scope
 
 
+@lru_cache(maxsize=1)
+def sealed_836_tree():
+    # Immutable fixture data only; admission and all negative injections rerun.
+    from tests import phase9_memory_scope_migration as memory
+    from tests import phase_8_37_scope_migration as successor
+
+    sealed = "a12565b9be070684e1d7d801ded4833d13121f94"
+    if memory._commit(sealed)[0] != successor.PROTECTED_TREE:
+        raise AssertionError("Immutable 8.36 fixture tree changed")
+    return memory._tree(successor.PROTECTED_TREE)
+
+
 @lru_cache(maxsize=None)
 def sealed_836_bytes(path):
-    # Immutable fixture data only; admission and all negative injections rerun.
-    return scope._git("show", "a12565b9be070684e1d7d801ded4833d13121f94:" + path)
+    from tests import phase9_memory_scope_migration as memory
+
+    sealed = "a12565b9be070684e1d7d801ded4833d13121f94"
+    return memory.verified_fixture_blob(scope._git, sealed, sealed_836_tree(), path)
 
 
 @contextmanager
@@ -36,6 +50,8 @@ def historical_candidate():
     def git(*args):
         if args == ("rev-parse", "HEAD"):
             return (sealed + "\n").encode()
+        if args == ("branch", "--show-current"):
+            return b"nayeon-v1\n"
         if args == ("ls-files", "--stage", "-z"):
             return b"".join(f"{mode} {oid} 0\t{p}".encode() + b"\0"
                             for p, (mode, oid) in sorted(tree.items()))
@@ -100,11 +116,9 @@ class Phase836IntegrityTests(unittest.TestCase):
             "4110fa69849f8127a325f9a9001284cd1bd3a59c")
         current = scope.assert_836_integrity()
         self.assertIn(current, {"COMPLETE_UNSTAGED", "EXACT_STAGED", "EXACT_CHILD"})
-        head = scope._git("rev-parse", "HEAD").decode("ascii").strip()
-        if current == "EXACT_CHILD":
-            self.assertNotEqual(head, admitted.PARENT)
-        else:
-            self.assertEqual(head, admitted.PARENT)
+        from tests.phase9_memory_scope_migration import assert_live_head
+
+        assert_live_head(self, current)
 
     def test_historical_tag_cannot_be_replaced(self):
         actual=scope._git

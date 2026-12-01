@@ -261,3 +261,18 @@ def assert_byok_a_current_source():
     if _digest(path, _disk(path)) != CANDIDATE_SHA256[path]:
         raise AssertionError("BYOK B changed live A adapter bytes")
     return True
+
+
+# Keep the original B callable and its sealed source prefix intact.
+_assert_byok_b_historical = assert_byok_b_integrity
+
+
+def assert_byok_b_integrity():
+    from tests import phase9_memory_scope_migration as memory
+
+    branch = _git("branch", "--show-current")
+    if branch == (memory.BRANCH + "\n").encode("ascii"):
+        return memory.assert_phase9_integrity()
+    if branch.decode().strip() != "nayeon-v1":
+        raise AssertionError("Wrong BYOK B product branch")
+    return _assert_byok_b_historical()

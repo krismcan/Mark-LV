@@ -70,7 +70,11 @@ def candidate(state="COMPLETE_UNSTAGED", *, transform=None, stage_paths=None,
     pins apply only to current bytes; all 19 frozen 8.36 pins stay untouched.
     """
     actual = scope._git
+    from tests.test_phase_836_scope_integrity import sealed_836_tree
+
     baseline = scope._tree(scope.PROTECTED)
+    if baseline != sealed_836_tree():
+        raise AssertionError("Immutable 8.36 replay inventory changed")
     data = {p: ("# synthetic 837 " + p + "\n").encode() for p in ADDED | MODIFIED}
     data[scope.SELF] = b'{"tests/phase_8_37_scope_migration.py": "' + b"0" * 64 + b'",}\n'
     pins = {p: scope._digest(p, b) for p, b in data.items()}
@@ -155,11 +159,12 @@ class Phase837IntegrityTests(unittest.TestCase):
             self.assertNotEqual(pin, "0" * 64)
         # The live current acceptance is the NEW exact BYOK successor;
         # all historical synthetic negative fixtures use the frozen body.
-        from tests.phase8_byok_b_scope_migration import assert_byok_b_integrity, PARENT
+        from tests.phase8_byok_b_scope_migration import assert_byok_b_integrity
+        from tests.phase9_memory_scope_migration import assert_live_head
+
         current = assert_byok_b_integrity()
         self.assertIn(current, STATES)
-        head = scope._git("rev-parse", "HEAD").decode().strip()
-        self.assertEqual(head, PARENT if current != "EXACT_CHILD" else head)
+        assert_live_head(self, current)
 
     def test_a02_isolated_child_uses_minus_b_and_leaves_no_ignored_cache(self):
         # Exercise the original A-02 test's REAL subprocess and bind its flags.
