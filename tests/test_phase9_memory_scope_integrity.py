@@ -1,5 +1,5 @@
 """Read-only live and causal controls for the exact Phase 9 test candidate."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 import re
 import stat
@@ -7,9 +7,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests import phase9_functional_scope_migration as functional
 from tests import phase9_memory_scope_migration as memory
 from tests import phase_8_30_scope_migration as legacy
 from tests import phase_8_36_scope_migration as phase836
+from tests import test_presentation_configuration_view as presentation
 from tests import phase_8_37_scope_migration as phase837
 from tests.test_phase8_byok_b_scope_integrity import delta, inventory
 
@@ -23,19 +25,24 @@ FLAG_QUERY = ("ls-files", "--debug", "--sparse", "-z")
 
 @contextmanager
 def candidate(state, *, change=None, partial=False, parents=None):
-    """Replace only current Git topology reads. History and disk stay genuine."""
+    """Replay 49fb + the original 25 approved bytes from the verified d0e52 tree."""
     actual = legacy._git
+    expected = functional._parent_tree()
     base = memory._tree(memory.DEVELOPMENT[-1][1])
-    expected = dict(base)
-    for path in memory.ENVELOPE:
-        expected[path] = ("100644", memory.prior._blob(memory.byok._disk(path)))
+    preimages = {
+        path: memory.verified_fixture_blob(actual, functional.PARENT, expected, path)
+        for path in functional.MODIFIED
+    }
+    memory._disk_inventory(expected.keys() | functional.ADDED)
     tree = memory._tree_oid(expected)
     parent_headers = [memory.CHECKPOINT] if parents is None else parents
     payload = (f"tree {tree}\n" + "".join(f"parent {p}\n" for p in parent_headers)
                + "author Fixture <fixture@example.invalid> 0 +0000\n"
                  "committer Fixture <fixture@example.invalid> 0 +0000\n\n"
                  "Synthetic Phase 9 candidate\n").encode("ascii")
-    child = memory._object_oid(b"commit", payload)
+    # The positive child is the actual d0e52 object. Only wrong-parent cases
+    # need a synthetic object, and it must still pass the real object hash check.
+    child = functional.PARENT if parents is None else memory._object_oid(b"commit", payload)
     head = child if state == "EXACT_CHILD" else memory.CHECKPOINT
     committed = expected if head == child else base
     index = dict(base if state == "COMPLETE_UNSTAGED" else expected)
@@ -49,12 +56,13 @@ def candidate(state, *, change=None, partial=False, parents=None):
         calls.append(args)
         if args == HEAD_QUERY:
             value = (head + "\n").encode("ascii")
-        elif args[:2] == ("merge-base", "--is-ancestor") and args[-1] == child:
+        elif (parents is not None and args[:2] == ("merge-base", "--is-ancestor")
+              and args[-1] == child):
             actual(*args[:-1], memory.CHECKPOINT)
             value = b""
-        elif args == ("cat-file", "commit", child):
+        elif parents is not None and args == ("cat-file", "commit", child):
             value = payload
-        elif args == ("ls-tree", "-r", "-z", "--full-tree", tree):
+        elif parents is not None and args == ("ls-tree", "-r", "-z", "--full-tree", tree):
             value = inventory(expected)
         elif args == INDEX_QUERY:
             value = inventory(index, index=True)
@@ -72,13 +80,31 @@ def candidate(state, *, change=None, partial=False, parents=None):
         elif args == memory.RAW + ("--cached",):
             changed = {p for p in index if index[p] != committed.get(p)}
             value = delta(committed, index, changed)
-        elif args == memory.RAW + (memory.CHECKPOINT, child):
+        elif parents is not None and args == memory.RAW + (memory.CHECKPOINT, child):
             value = delta(base, expected, memory.ENVELOPE)
         else:
             value = actual(*args)
         return change(args, value) if change else value
 
-    with mock.patch.object(legacy, "_git", side_effect=git):
+    disk = memory.byok._disk
+    iterdir = Path.iterdir
+    later_additions = {memory.ROOT / path for path in functional.ADDED}
+
+    def historical_entries(directory):
+        # Only the later additions disappear in the historical fixture.
+        # lstat and the original full disk checker still run on each entry.
+        return (entry for entry in iterdir(directory) if entry not in later_additions)
+
+    with ExitStack() as stack:
+        stack.enter_context(mock.patch.object(legacy, "_git", side_effect=git))
+        stack.enter_context(mock.patch.object(
+            memory.byok, "_disk", side_effect=lambda path:
+            preimages[path] if path in preimages else disk(path)))
+        stack.enter_context(mock.patch.object(Path, "iterdir", historical_entries))
+        stack.enter_context(mock.patch.object(
+            memory, "assert_phase9_integrity", memory._assert_phase9_historical))
+        stack.enter_context(mock.patch.object(
+            memory, "project_memory_sources", memory._project_historical_memory_sources))
         yield calls
 
 
@@ -165,6 +191,7 @@ class Phase9MemoryScopeTests(unittest.TestCase):
                     memory.byok.assert_byok_b_integrity()
             self.assertEqual(reached, [query])
 
+    @candidate("COMPLETE_UNSTAGED")
     def test_literal_candidate_bytes_and_frozen_memory_bytes_are_checked_each_time(self):
         data = memory.byok._disk
         frozen = memory.prior._frozen
@@ -199,6 +226,7 @@ class Phase9MemoryScopeTests(unittest.TestCase):
         expected = hashlib.sha256(prefix + b"0" * 64 + suffix).hexdigest()
         self.assertEqual(memory._digest(memory.SELF, raw), expected)
 
+    @candidate("COMPLETE_UNSTAGED")
     def test_self_pin_checks_its_literal_and_rejects_duplicate_or_newline_change(self):
         raw = memory.byok._disk(memory.SELF)
         match = memory.SELF_PIN.search(raw)
@@ -216,6 +244,7 @@ class Phase9MemoryScopeTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "^Phase 9 candidate byte mismatch"):
                 memory.assert_phase9_integrity()
 
+    @candidate("COMPLETE_UNSTAGED")
     def test_links_are_inspected_before_disk_contents(self):
         target = memory.ROOT / "nayeon/memory"
         original = Path.lstat
@@ -232,6 +261,7 @@ class Phase9MemoryScopeTests(unittest.TestCase):
             memory.assert_phase9_integrity()
         self.assertEqual(seen, [target])
 
+    @candidate("COMPLETE_UNSTAGED")
     def test_older_projections_keep_unknowns_and_require_fresh_complete_proof(self):
         paths = set(memory.MEMORY_SOURCES)
         extras = {"nayeon/memory/unreviewed.py", "NAYEON/memory/contracts.py",
@@ -273,6 +303,41 @@ class Phase9MemoryScopeTests(unittest.TestCase):
             proof.assert_not_called()
             with self.assertRaisesRegex(AssertionError, "^causal refusal$"):
                 memory.assert_checkpoint_branch(self, memory.BRANCH)
+
+    @candidate("COMPLETE_UNSTAGED")
+    def test_original_presentation_view_boundary_replays_authenticated_sources(self):
+        predecessor = memory._tree(functional.PARENT_TREE)
+        view_test = "tests/test_presentation_configuration_view.py"
+        preimage = memory.verified_fixture_blob(memory._git, functional.PARENT, predecessor, view_test)
+        self.assertEqual(memory.byok._disk(view_test), preimage)
+        self.assertEqual(hashlib.sha256(preimage).hexdigest(), memory.CANDIDATE_SHA256[view_test])
+        self.assertNotEqual((memory.ROOT / view_test).read_bytes(), preimage)
+
+        root = memory.ROOT / "nayeon"
+        sources = {memory.ROOT / path: path for path in predecessor
+                   if path.startswith("nayeon/") and path.endswith(".py")}
+        seen = set()
+        rglob, read_text = Path.rglob, Path.read_text
+
+        def historical_paths(directory, pattern, *args, **kwargs):
+            if directory == root and pattern == "*.py":
+                return iter(sources)
+            return rglob(directory, pattern, *args, **kwargs)
+
+        def historical_source(path, *args, **kwargs):
+            if path in sources:
+                relative = sources[path]
+                seen.add(relative)
+                raw = memory.verified_fixture_blob(memory._git, functional.PARENT, predecessor, relative)
+                return raw.decode("utf-8")
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "rglob", historical_paths), \
+                mock.patch.object(Path, "read_text", historical_source):
+            presentation.PresentationViewBoundaryTests().assert_no_references(
+                {"view", "nayeon.config.view", "PresentationConfigurationView",
+                 "presentation_configuration_view"}, {"nayeon/config/view.py"})
+        self.assertEqual(seen, set(sources.values()) - {"nayeon/config/view.py"})
 
 
 if __name__ == "__main__":

@@ -427,3 +427,47 @@ def assert_live_head(testcase, state):
                              f"{head} {parent}\n".encode("ascii"))
     else:
         testcase.assertEqual(head, parent)
+
+
+# Keep the exact 49fb verifier and projection available for explicit replay.
+_assert_phase9_historical = assert_phase9_integrity
+_project_historical_memory_sources = project_memory_sources
+_assert_historical_live_head = assert_live_head
+
+
+def assert_phase9_integrity():
+    from tests.phase9_functional_scope_migration import assert_functional_integrity
+
+    return assert_functional_integrity()
+
+
+def project_memory_sources(actual):
+    from tests.phase9_functional_scope_migration import MEMORY_SOURCES as approved
+
+    if type(actual) is not set or any(type(path) is not str for path in actual):
+        raise AssertionError("Untrusted Phase 9 inventory")
+    if actual & approved:
+        state = assert_phase9_integrity()
+        if type(state) is not str or state not in STATES:
+            raise AssertionError("Unadmitted Phase 9 Memory projection")
+    return actual - approved
+
+
+def assert_live_head(testcase, state):
+    branch = _git("branch", "--show-current")
+    if branch == (PRODUCT_BRANCH + "\n").encode("ascii"):
+        return _assert_historical_live_head(testcase, state)
+    if branch != (BRANCH + "\n").encode("ascii"):
+        raise AssertionError("Wrong Phase 9 live checkout branch")
+
+    from tests.phase9_functional_scope_migration import PARENT
+
+    verified = assert_phase9_integrity()
+    testcase.assertTrue(type(verified) is str and verified in STATES)
+    testcase.assertEqual(verified, state)
+    head = byok._oid("rev-parse", "HEAD")
+    if state == "EXACT_CHILD":
+        testcase.assertEqual(_git("rev-list", "--parents", "-n", "1", head),
+                             f"{head} {PARENT}\n".encode("ascii"))
+    else:
+        testcase.assertEqual(head, PARENT)

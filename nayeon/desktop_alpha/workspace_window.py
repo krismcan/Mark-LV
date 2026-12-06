@@ -33,7 +33,7 @@ REPLY_MESSAGES = frozenset((ERROR_TEXT, SIMULATED_TEXT, REPLY_WAITING,
 
 class WorkspaceWindow(ttk.Frame):
     def __init__(self, root, *, on_conversation, on_settings, on_connection,
-                 on_reply_retire=None):
+                 on_reply_retire=None, on_memory=None):
         self._creator_thread = threading.get_ident()
         self._reply_root = root
         self._reply_poll_token = self._reply_poll_handle = None
@@ -64,11 +64,14 @@ class WorkspaceWindow(ttk.Frame):
         navigation = ttk.Frame(self, style="Offline.TFrame")
         navigation.pack(fill="x", pady=(0, 20))
         self.navigation_buttons = []
-        for name, label, command in (
+        entries = (
             ("conversation", "Conversation", on_conversation),
             ("settings", "Presentation Settings", on_settings),
             ("connection", "Connection", on_connection),
-        ):
+        )
+        if on_memory is not None:
+            entries += (("memory", "Memory", on_memory),)
+        for name, label, command in entries:
             button = ttk.Button(navigation, name=name, text=label, command=lambda callback=command: self._dispatch(callback),
                                 takefocus=True)
             button.pack(side="left", padx=(0, 10))

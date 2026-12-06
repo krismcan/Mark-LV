@@ -20,8 +20,9 @@ from nayeon.desktop_alpha.conversation_session import (
 )
 from nayeon.desktop_alpha.presentation_window import PresentationWindow
 from nayeon.desktop_alpha.offline_completion_admission import (
-    CANCELLED, UNAVAILABLE, WAITING, DelayedOfflineCompletion,
+    CANCELLED, UNAVAILABLE, WAITING, CompletionState, DelayedOfflineCompletion,
 )
+from nayeon.desktop_alpha.memory_application_composition import _create_memory_application
 from nayeon.desktop_alpha.workspace_window import (
     ConnectionWindow, ConversationWindow, WorkspaceWindow,
     REPLY_CANCELLED, REPLY_DRAINING, REPLY_HOLD, REPLY_WAITING,
@@ -105,6 +106,8 @@ class OfflineWorkspaceApplication:
         self._edit = None
         self._pending = None
         self._published_document = PresentationConfigurationDocumentV1()
+        self._memory_ready = False
+        self._memory = _create_memory_application(root, is_idle=self._memory_current)
         root.title("Nayeon | Offline Preview")
         root.geometry("860x680")
         root.minsize(680, 600)
@@ -113,9 +116,11 @@ class OfflineWorkspaceApplication:
         root.bind("<Destroy>", self._root_destroyed, add="+")
         self.workspace = WorkspaceWindow(
             root, on_conversation=self.show_conversation, on_settings=self.show_settings,
-            on_connection=self.show_connection, on_reply_retire=self.retry_reply_retirement)
+            on_connection=self.show_connection, on_reply_retire=self.retry_reply_retirement,
+            on_memory=self.show_memory if self._memory.available else None)
         self._bootstrap_readonly_presentation()
         self.show_conversation()
+        self._memory_ready = True
 
     def _bootstrap_readonly_presentation(self) -> None:
         self._require_creator_thread()
@@ -563,6 +568,7 @@ class OfflineWorkspaceApplication:
     def _root_destroyed(self, event) -> None:
         self._require_creator_thread()
         if event.widget is self.root:
+            self._memory.revoke(destroy=False)
             self._retire_connection(destroy=False)
             self._reply_serial += 1
             self._reply_closing = True
@@ -586,6 +592,7 @@ class OfflineWorkspaceApplication:
             return
         # Block admission and revoke delivery BEFORE any UI/Tcl seam.
         self._reply_closing = True
+        self._memory.revoke()
         self._reply_navigation = None
         self._reply_serial += 1
         self._reply_owner.request_close()
@@ -631,6 +638,38 @@ class OfflineWorkspaceApplication:
         self._require_creator_thread()
         self._show(_Page.CONNECTION)
 
+    def show_memory(self) -> None:
+        self._require_creator_thread()
+        self._memory.open(self._prepare_memory_entry)
+
+    def _memory_idle(self) -> bool:
+        self._require_creator_thread()
+        return (self._memory_ready and self._root_alive and not self._closed
+                and not self._busy and self._operation_token is None
+                and not self._reply_busy and not self._reply_closing
+                and self._reply_ticket is None and self._reply_navigation is None
+                and not self._reply_owner.has_worker and not self._reply_owner.poisoned
+                and self._completion.state is CompletionState.IDLE
+                and not self._connection_opening and not self._connection_blocked
+                and self._connection is None)
+
+    def _memory_current(self) -> bool:
+        self._require_creator_thread()
+        return self._active_view is None and self._memory_idle()
+
+    def _prepare_memory_entry(self, current) -> bool:
+        self._require_creator_thread()
+        if (not self._memory_idle() or not self._root_exists()
+                or self.root.grab_current() is not None
+                or not current() or not self._memory_idle()):
+            return False
+        self._busy = True
+        try:
+            self._retire_view()
+        finally:
+            self._busy = False
+        return self._memory_current()
+
     def _retire_connection(self, *, destroy=True):
         self._require_creator_thread()
         child = self._connection
@@ -673,6 +712,10 @@ class OfflineWorkspaceApplication:
 
     def _show(self, page: _Page) -> None:
         self._require_creator_thread()
+        memory_transition = self._memory.transitioning
+        self._memory.revoke()
+        if memory_transition:
+            return
         self._retire_connection()
         origin_view, origin_token, origin_generation = (
             self._active_view, self._active_token, self._generation)

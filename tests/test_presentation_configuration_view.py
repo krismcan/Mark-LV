@@ -55,6 +55,22 @@ PHASE_8_5_DELTA = {
          "nayeon/desktop_alpha/notepad.py",
 }
 MODULE = "nayeon/config/view.py"
+VIEW_TARGETS = {"view", "nayeon.config.view", "PresentationConfigurationView",
+                "presentation_configuration_view"}
+# These are the bare AST names bound to the reviewed Tk windows, their
+# class-local fields, or the journal's memoryview. The raw pins bind every
+# line to its original scope, including the nested Tk callbacks.
+PHASE9_LOCAL_VIEW_LINES = {
+    "nayeon/desktop_alpha/memory_application_composition.py": {125, 126, 131, 135, 136},
+    "nayeon/desktop_alpha/memory_management_window.py": {
+        222, 242, 334, 336, 337, 338, 339, 341, 344, 345, 354, 355, 357, 362,
+        366, 367, 368, 372, 375, 379, 383, 384, 386, 387, 388, 394, 397, 482,
+        483, 485, 491, 492, 493, 496, 497, 501, 506, 507, 510, 513, 515, 518,
+        519, 527, 529, 535, 540, 546, 548, 550, 552, 555, 573, 577, 581, 599,
+        601, 602, 670, 671, 675,
+    },
+    "nayeon/memory/windows_journal_protection.py": {133, 134, 135},
+}
 STARTING_HEAD = "35c0246362fbecc3df8532b63d42087b32b22646"
 PRODUCT_COMMIT = "94e0c2896c8df87421c80edcfc4fd3de48fd8ac7"
 TAG = "nayeon-v1-openai-credential-validation-canonical-routing-01"
@@ -294,22 +310,75 @@ def presentation_configuration_view(
                 continue
             if owner_may_reference(rel, targets):
                 continue
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if isinstance(node, ast.ImportFrom):
-                    self.assertNotIn(node.module, targets, str(path))
-                    if node.module == "nayeon.config":
-                        for alias in node.names:
-                            self.assertNotIn("nayeon.config." + alias.name, targets, str(path))
-                if isinstance(node, ast.alias):
-                    self.assertNotIn(node.name, targets, str(path))
-                if isinstance(node, ast.Name):
-                    self.assertNotIn(node.id, targets, str(path))
-                if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    self.assertNotIn(node.value, targets, str(path))
+            self._assert_no_reference_nodes(ast.parse(path.read_text(encoding="utf-8")), targets, path)
+
+    def _assert_no_reference_nodes(self, tree, targets, path, *, local_view_lines=(), legacy_owner=False):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                self.assertNotIn(node.module, targets, str(path))
+                if node.module == "nayeon.config":
+                    for alias in node.names:
+                        self.assertNotIn("nayeon.config." + alias.name, targets, str(path))
+            if isinstance(node, ast.alias):
+                self.assertNotIn(node.name, targets, str(path))
+            if isinstance(node, ast.Name):
+                if node.id == "view" and (legacy_owner or (
+                        node.lineno in local_view_lines and isinstance(node.ctx, (ast.Load, ast.Store)))):
+                    continue
+                self.assertNotIn(node.id, targets, str(path))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                self.assertNotIn(node.value, targets, str(path))
+
+    def _assert_live_view_source(self, relative, raw, *, local_view_lines=(), legacy_owner=False):
+        tree = ast.parse(raw.decode("utf-8"), filename=relative)
+        self._assert_no_reference_nodes(tree, VIEW_TARGETS, relative,
+                                        local_view_lines=local_view_lines, legacy_owner=legacy_owner)
+        config_names = {"config"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                config_names.update(alias.asname for alias in node.names
+                                    if alias.name == "nayeon.config" and alias.asname)
+            if isinstance(node, ast.ImportFrom) and node.module in ("nayeon", None):
+                config_names.update(alias.asname or alias.name for alias in node.names if alias.name == "config")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.alias):
+                self.assertNotIn(node.asname, VIEW_TARGETS, relative)
+            if isinstance(node, ast.ImportFrom) and node.module in ("config", "nayeon.config"):
+                self.assertNotIn("*", {alias.name for alias in node.names}, relative)
+            if isinstance(node, ast.ImportFrom) and node.module in ("config.view", "view"):
+                self.fail(f"Presentation view import in {relative}")
+            if isinstance(node, ast.Attribute) and node.attr in VIEW_TARGETS:
+                receiver = node.value
+                if (node.attr != "view"
+                        or isinstance(receiver, ast.Name) and receiver.id in config_names
+                        or isinstance(receiver, ast.Attribute) and receiver.attr == "config"):
+                    self.fail(f"Presentation view reference in {relative}")
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                self.assertNotIn(node.value, {"config.view", ".view", ".config.view"}, relative)
 
     def test_view_has_zero_production_consumers(self):
-        self.assert_no_references({"view", "nayeon.config.view", "PresentationConfigurationView",
-                                   "presentation_configuration_view"}, {MODULE})
+        from tests import phase9_functional_scope_migration as functional
+
+        paths = {path.relative_to(ROOT).as_posix(): path for path in (ROOT / "nayeon").rglob("*.py")}
+        exceptions = paths.keys() & PHASE9_LOCAL_VIEW_LINES.keys()
+        if exceptions:
+            state = functional.assert_functional_integrity()
+            self.assertTrue(type(state) is str and state in functional.memory.STATES,
+                            "Unadmitted Phase 9 presentation view exception")
+            self.assertEqual(exceptions, PHASE9_LOCAL_VIEW_LINES.keys())
+        for relative, path in paths.items():
+            if relative == MODULE:
+                continue
+            # Preserve the previously approved application owner and its exact
+            # import assertion. Also check its aliases, attributes and strings.
+            legacy_owner = owner_may_reference(relative, VIEW_TARGETS)
+            if relative in exceptions:
+                raw = functional.memory.byok._disk(relative)
+                functional._check_pin(relative, raw, functional.FUNCTIONAL_SHA256[relative])
+            else:
+                raw = path.read_bytes()
+            self._assert_live_view_source(relative, raw, legacy_owner=legacy_owner,
+                                          local_view_lines=PHASE9_LOCAL_VIEW_LINES.get(relative, ()))
 
     def test_view_is_only_new_document_and_presentation_consumer(self):
         self.assert_no_references({"nayeon.config.document", "PresentationConfigurationDocumentV1",
