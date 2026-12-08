@@ -374,7 +374,7 @@ def presentation_configuration_view(
             legacy_owner = owner_may_reference(relative, VIEW_TARGETS)
             if relative in exceptions:
                 raw = functional.memory.byok._disk(relative)
-                functional._check_pin(relative, raw, functional.FUNCTIONAL_SHA256[relative])
+                functional.check_live_source_pin(relative, raw)
             else:
                 raw = path.read_bytes()
             self._assert_live_view_source(relative, raw, legacy_owner=legacy_owner,

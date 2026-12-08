@@ -471,3 +471,25 @@ def assert_live_head(testcase, state):
                              f"{head} {PARENT}\n".encode("ascii"))
     else:
         testcase.assertEqual(head, PARENT)
+
+
+# The current development route now has the authenticated closed-gate parent.
+_assert_functional_live_head = assert_live_head
+
+
+def assert_live_head(testcase, state):
+    branch = _git("branch", "--show-current")
+    if branch != (BRANCH + "\n").encode("ascii"):
+        return _assert_functional_live_head(testcase, state)
+
+    from tests.phase9_functional_scope_migration import ACTIVATION_BASE
+
+    verified = assert_phase9_integrity()
+    testcase.assertTrue(type(verified) is str and verified in STATES)
+    testcase.assertEqual(verified, state)
+    head = byok._oid("rev-parse", "HEAD")
+    if state == "EXACT_CHILD":
+        testcase.assertEqual(_git("rev-list", "--parents", "-n", "1", head),
+                             f"{head} {ACTIVATION_BASE}\n".encode("ascii"))
+    else:
+        testcase.assertEqual(head, ACTIVATION_BASE)

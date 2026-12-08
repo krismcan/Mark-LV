@@ -346,16 +346,23 @@ class _ReleaseCandidateMemoryApplication(_JournaledMemoryApplication):
         from nayeon.memory.windows_snapshot_store import _Refused
 
         self._thread()
-        if self._access is None:
+        access = self._access
+        if access is None:
             raise _Refused()
-        tenure, active_turn, request = self._access
+        tenure, active_turn, request = access
         turn = active_turn()
         host = self._host
+        root_id, window_id = self._root_id, self._window_id
         if (turn is None or host._turn is not turn or not self._admission_current(tenure)
                 or not host._view_matches(turn) or not self._root.winfo_viewable()
-                or self._root.winfo_id() != self._root_id or turn.view.winfo_id() != self._window_id
+                or self._root.winfo_id() != root_id or turn.view.winfo_id() != window_id
                 or (turn.activated and host._remaining(turn) <= 0)
                 or not self._local.permits(request)):
+            raise _Refused()
+        # A Tk result may describe a window whose tenure ended during the query.
+        if (self._access is not access or self._tenure is not tenure or self._host is not host
+                or host._turn is not turn or host._window is not turn.view or turn.refusal is not None
+                or (self._root_id, self._window_id) != (root_id, window_id) or not self._is_idle()):
             raise _Refused()
         if effect:
             if turn.provisioning:
@@ -375,22 +382,28 @@ class _ReleaseCandidateMemoryApplication(_JournaledMemoryApplication):
         from nayeon.memory.windows_owner_identity import (
             WindowsMemoryOwnerResultV1, WindowsMemoryOwnerStatus,
         )
+        from nayeon.memory.windows_snapshot_store import _Refused
 
         if not self._local.permits(request):
             return None
-        turn = self._host._turn
+        host, tenure = self._host, self._tenure
+        turn = host._turn
         if turn is None or (self._ports is None and not turn.activated):
             return None
-        if self._root_id is None:
-            self._root_id = self._root.winfo_id()
-        if self._window_id is None:
-            self._window_id = turn.view.winfo_id()
-        self._access = self._tenure, ref(turn), request
+        root_id = self._root.winfo_id() if self._root_id is None else self._root_id
+        window_id = turn.view.winfo_id() if self._window_id is None else self._window_id
+        if (tenure is None or self._tenure is not tenure or self._host is not host
+                or host._turn is not turn or host._window is not turn.view or turn.refusal is not None):
+            raise _Refused()
+        self._root_id, self._window_id = root_id, window_id
+        self._access = access = tenure, ref(turn), request
         self._require_current()
-        if self._ports is None:
-            self._ports = self._open_candidate()
-        identity = self._ports._native.identity()
+        ports = self._ports if self._ports is not None else self._open_candidate()
+        identity = ports._native.identity()
+        if self._access is not access:
+            raise _Refused()
         self._require_current()
+        self._ports = ports
         return WindowsMemoryOwnerResultV1(WindowsMemoryOwnerStatus.RESOLVED, identity.namespace)
 
     def _probe_setup(self, owner):

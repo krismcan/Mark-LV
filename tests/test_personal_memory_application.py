@@ -16,6 +16,7 @@ from nayeon.desktop_alpha import application, presentation_profile_owner
 from nayeon.desktop_alpha.memory_application_composition import (
     _IsolatedJournaledMemoryApplication,
     _MemoryApplication,
+    _ReleaseCandidateMemoryApplication,
 )
 from nayeon.desktop_alpha.offline_completion_admission import CompletionState
 from nayeon.memory.management_owner import (
@@ -749,6 +750,78 @@ class PersonalMemoryApplicationTests(unittest.TestCase):
         self._journal_review(view, view.setup_button, self._confirm)
         self.assertIn("setup verified", view.status.cget("text"))
         self.assertEqual(_state(self.transaction, self.namespace).revision, 0)
+
+    def _launch_isolated_activation(self):
+        if not _NATIVE:
+            self.skipTest("requires opt-in isolated Windows NTFS transaction fixture")
+        stack = self.enterContext(ExitStack())
+        self.fixture = _NativeTransactionFixture(stack)
+        self.namespace = self.fixture.owner.namespace
+        self.transaction = _Port._for_isolated_candidate(self.fixture.candidate(stack))
+        stack.enter_context(mock.patch.object(_ReleaseCandidateMemoryApplication, "_open_candidate",
+                                              return_value=self.transaction))
+        self.assertIs(native_journal._production_memory_release_qualified(), False)
+        with mock.patch.object(application, "_create_memory_application",
+                               side_effect=_ReleaseCandidateMemoryApplication):
+            self._launch(synthetic=False)
+        self.assertIsNone(self.memory._ports)
+        pane = self._open()
+        self._confirm_setup(pane)
+        return pane
+
+    def _revoke_during_window_identity(self, pane, command):
+        sampled = []
+        window_id = pane.winfo_id
+
+        def stale_window_id():
+            result = window_id()
+            turn = self.host._turn
+            self.assertIsNone(turn.refusal)
+            # Reentrant Memory dispatch revokes the current turn without
+            # destroying the widget or changing its still-valid window ID.
+            self.host._run(pane, Operation.INSPECT)
+            self.assertIsNotNone(turn.refusal)
+            sampled.append(result)
+            return result
+
+        with mock.patch.object(pane, "winfo_id", side_effect=stale_window_id):
+            try:
+                return command()
+            finally:
+                self.assertEqual(sampled, [self.memory._window_id])
+
+    def test_isolated_activation_read_refuses_revocation_during_last_window_query(self):
+        pane = self._launch_isolated_activation()
+        load = self.memory.load
+        initial = self.fixture.created.copy()
+        with mock.patch.object(self.memory, "load", side_effect=lambda:
+                               self._revoke_during_window_identity(pane, load)) as read, \
+                mock.patch.object(self.transaction, "guard", wraps=self.transaction.guard) as guard:
+            self._desktop_event(pane.inspect_button)
+            read.assert_called_once_with()
+            guard.assert_not_called()
+        self.assertIsNone(pane.inspection)
+        self.assertEqual(self.fixture.created, initial)
+        self._desktop_event(pane.inspect_button)
+        self.assertIsNotNone(pane.inspection)
+
+    def test_isolated_activation_save_leaves_intent_after_revocation_during_last_window_query(self):
+        pane = self._launch_isolated_activation()
+        self._desktop_event(pane.inspect_button)
+        pane.entry.insert(0, _TEXT)
+        create = self.memory.create
+        with mock.patch.object(self.memory, "create", side_effect=lambda snapshot:
+                               self._revoke_during_window_identity(pane, lambda: create(snapshot))) as save, \
+                mock.patch.object(self.transaction, "create", wraps=self.transaction.create) as write:
+            self._journal_review(pane, pane.review_buttons[Operation.SAVE], self._confirm)
+            save.assert_called_once()
+            write.assert_not_called()
+        pending = _state(self.transaction, self.namespace)
+        self.assertIs(pending.audit.stage, Stage.INTENT)
+        self.assertIs(self.transaction.load().status, _fs.WindowsSnapshotStoreStatus.MISSING)
+        self._journal_review(pane, pane.reconcile_button, self._confirm)
+        self.assertEqual(_state(self.transaction, self.namespace), pending.finish(Stage.PRIOR_OBSERVED))
+        self.assertIs(self.transaction.load().status, _fs.WindowsSnapshotStoreStatus.MISSING)
 
     def test_native_candidate_explicit_setup_and_all_management_operations(self):
         self._launch_native_candidate()

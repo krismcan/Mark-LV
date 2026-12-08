@@ -1,5 +1,5 @@
 """Causal qualification controls using real frozen history and candidate bytes."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 from pathlib import Path
 import re
@@ -29,21 +29,30 @@ ANCESTRY_QUERY = ("merge-base", "--is-ancestor")
 
 
 @contextmanager
-def candidate(state, *, transform=None, omit_stage=None, parents=None):
-    """Inject only current topology records. The guard proves real history and disk."""
+def candidate(state, *, transform=None, omit_stage=None, parents=None, activation=False):
+    """Supply synthetic topology records with authenticated history and exact bytes."""
     actual = legacy._git
-    base = memory._tree(functional.PARENT_TREE)
-    raw = {path: memory.byok._disk(path) for path in functional.ADDED | functional.MODIFIED}
+    disk = memory.byok._disk
+    qualified = memory._tree(functional.ACTIVATION_BASE_TREE)
+    if activation:
+        parent, base = functional.ACTIVATION_BASE, qualified
+        added, modified = frozenset(), functional.ACTIVATION_MODIFIED
+        raw = {path: disk(path) for path in modified}
+    else:
+        parent, base = functional.PARENT, memory._tree(functional.PARENT_TREE)
+        added, modified = functional.ADDED, functional.MODIFIED
+        raw = {path: memory.verified_fixture_blob(actual, functional.ACTIVATION_BASE, qualified, path)
+               for path in added | modified}
     blobs = {memory.prior._blob(data): data for data in raw.values()}
     expected = {**base, **{p: ("100644", memory.prior._blob(data)) for p, data in raw.items()}}
     tree = memory._tree_oid(expected)
-    parent_headers = [functional.PARENT] if parents is None else parents
+    parent_headers = [parent] if parents is None else parents
     payload = (f"tree {tree}\n" + "".join(f"parent {p}\n" for p in parent_headers)
                + "author Fixture <fixture@example.invalid> 0 +0000\n"
                  "committer Fixture <fixture@example.invalid> 0 +0000\n\n"
                  "Synthetic functional qualification child\n").encode("ascii")
     child = memory._object_oid(b"commit", payload)
-    head = child if state == "EXACT_CHILD" else functional.PARENT
+    head = child if state == "EXACT_CHILD" else parent
     committed = expected if head == child else base
     unstaged = state == "COMPLETE_UNSTAGED"
     index = dict(base if unstaged else expected)
@@ -52,18 +61,18 @@ def candidate(state, *, transform=None, omit_stage=None, parents=None):
             index[omit_stage] = base[omit_stage]
         else:
             del index[omit_stage]
-    working = {p: ("100644", "0" * 40) for p in functional.MODIFIED}
+    working = {p: ("100644", "0" * 40) for p in modified}
     calls = []
 
     def git(*args):
         calls.append(args)
         if args in (HEAD, BRANCH_REF):
             value = (head + "\n").encode("ascii")
-        elif (args[:2] == ANCESTRY_QUERY and args[2] in ANCESTORS
-              and args[3:] == (child,) and parent_headers == [functional.PARENT]):
+        elif (args[:2] == ANCESTRY_QUERY and args[2] in (*ANCESTORS, parent)
+              and args[3:] == (child,) and parent_headers == [parent]):
             # The synthetic commit has this sole parent. Ask real Git about
             # that parent's graph so a missing protected ancestor still fails.
-            value = actual(*args[:-1], functional.PARENT)
+            value = actual(*args[:-1], parent)
         elif args == ("rev-list", "--parents", "-n", "1", child):
             value = (" ".join([child, *parent_headers]) + "\n").encode("ascii")
         elif args == ("cat-file", "commit", child):
@@ -82,19 +91,25 @@ def candidate(state, *, transform=None, omit_stage=None, parents=None):
                 b"  dev: 0\tino: 0\n  uid: 0\tgid: 0\n  size: 1\tflags: 0\n"
                 for p in sorted(index))
         elif args == UNTRACKED:
-            value = b"".join(p.encode() + b"\0" for p in sorted(functional.ADDED - index.keys()))
+            value = b"".join(p.encode() + b"\0" for p in sorted(added - index.keys()))
         elif args == memory.RAW:
-            value = delta(index, working, functional.MODIFIED) if unstaged else b""
+            value = delta(index, working, modified) if unstaged else b""
         elif args == memory.RAW + ("--cached",):
             staged = {p for p in index if index[p] != committed.get(p)}
             value = delta(committed, index, staged) if staged else b""
-        elif args == memory.RAW + (functional.PARENT, child):
-            value = delta(base, expected, functional.ADDED | functional.MODIFIED)
+        elif args == memory.RAW + (parent, child):
+            value = delta(base, expected, added | modified)
         else:
             value = actual(*args)
         return transform(args, value) if transform else value
 
-    with mock.patch.object(legacy, "_git", side_effect=git):
+    with ExitStack() as stack:
+        stack.enter_context(mock.patch.object(legacy, "_git", side_effect=git))
+        if not activation:
+            stack.enter_context(mock.patch.object(memory.byok, "_disk", side_effect=lambda path:
+                                                  raw[path] if path in raw else disk(path)))
+            stack.enter_context(mock.patch.object(functional, "assert_functional_integrity",
+                                                  functional._assert_functional_historical))
         yield calls, child
 
 
@@ -329,21 +344,22 @@ class Phase9FunctionalScopeTests(unittest.TestCase):
             self.assertEqual(read, [path] * 3)
 
     def test_repin_cannot_replace_the_original_verifier_prefix(self):
-        disk = memory.byok._disk
-        current = disk(memory.SELF)
-        modified = b"# altered original verifier\n" + current
-        pin = hashlib.sha256(modified).hexdigest()
+        with candidate("COMPLETE_UNSTAGED"):
+            disk = memory.byok._disk
+            modified = b"# altered original verifier\n" + disk(memory.SELF)
+            pin = hashlib.sha256(modified).hexdigest()
 
-        def substituted(path):
-            return modified if path == memory.SELF else disk(path)
+            def substituted(path):
+                return modified if path == memory.SELF else disk(path)
 
-        with mock.patch.dict(functional.TEST_SHA256, {memory.SELF: pin}), \
-                mock.patch.object(memory.byok, "_disk", substituted):
-            with self.assertRaisesRegex(AssertionError, "integrity predecessor source prefix mismatch"):
-                memory.assert_phase9_integrity()
+            with mock.patch.dict(functional.TEST_SHA256, {memory.SELF: pin}), \
+                    mock.patch.object(memory.byok, "_disk", substituted):
+                with self.assertRaisesRegex(AssertionError, "integrity predecessor source prefix mismatch"):
+                    memory.assert_phase9_integrity()
 
     def test_normalized_self_pin_checks_its_literal_and_all_other_raw_bytes(self):
-        raw = memory.byok._disk(functional.SELF)
+        qualified = memory._tree(functional.ACTIVATION_BASE_TREE)
+        raw = memory.verified_fixture_blob(memory._git, functional.ACTIVATION_BASE, qualified, functional.SELF)
         pin = functional.TEST_SHA256[functional.SELF]
         marker = functional.SELF_PIN.search(raw)
         self.assertEqual(marker[2], pin.encode("ascii"))
@@ -413,6 +429,139 @@ class Phase9FunctionalScopeTests(unittest.TestCase):
         unknown = "nayeon/memory/unapproved_journal_protection.py"
         with self.assertRaisesRegex(AssertionError, "'view' unexpectedly found.*" + re.escape(unknown)):
             boundary._assert_live_view_source(unknown, disk(relative))
+
+
+class Phase9ActivationScopeTests(unittest.TestCase):
+    def test_live_and_exact_successor_topologies(self):
+        live = memory.assert_phase9_integrity()
+        self.assertIn(live, memory.STATES)
+        memory.assert_live_head(self, live)
+        for state in memory.STATES:
+            with self.subTest(state=state), candidate(state, activation=True) as (calls, child):
+                self.assertEqual(phase836.assert_836_integrity(), state)
+                self.assertIn(("cat-file", "commit", functional.ACTIVATION_BASE), calls)
+                self.assertIn(("ls-tree", "-r", "-z", "--full-tree", functional.ACTIVATION_BASE_TREE), calls)
+                self.assertIn(memory.RAW + (functional.PARENT, functional.ACTIVATION_BASE), calls)
+                self.assertIn(INDEX, calls)
+                self.assertIn(FLAGS, calls)
+                self.assertIn(memory.RAW + ("--cached",), calls)
+                head = child if state == "EXACT_CHILD" else functional.ACTIVATION_BASE
+                self.assertEqual([query for query in calls if query[:2] == ANCESTRY_QUERY],
+                                 [(*ANCESTRY_QUERY, ancestor, head) for ancestor in
+                                  (*ANCESTORS, functional.ACTIVATION_BASE)])
+                if state != "COMPLETE_UNSTAGED":
+                    self.assertEqual(sum(args[:2] == ("cat-file", "blob") for args in calls), 6)
+                if state == "EXACT_CHILD":
+                    self.assertIn(memory.RAW + (functional.ACTIVATION_BASE, child), calls)
+
+    def test_successor_partial_stage_wrong_parent_merge_and_grandchild_refuse(self):
+        with candidate("EXACT_STAGED", activation=True, omit_stage=functional.SELF):
+            with self.assertRaisesRegex(AssertionError, "activation partial stage"):
+                memory.assert_phase9_integrity()
+        with candidate("EXACT_CHILD", activation=True) as (_, child):
+            self.assertEqual(memory.assert_phase9_integrity(), "EXACT_CHILD")
+        for parents in ([functional.PARENT], [functional.ACTIVATION_BASE, functional.PARENT], [child]):
+            with self.subTest(parents=parents), candidate("EXACT_CHILD", activation=True,
+                                                         parents=parents) as (calls, bad_child):
+                with self.assertRaisesRegex(AssertionError, "activation expected a sole direct child"):
+                    memory.assert_phase9_integrity()
+                self.assertIn(("cat-file", "commit", bad_child), calls)
+                self.assertFalse(any(query[:2] == ANCESTRY_QUERY for query in calls))
+
+    def test_successor_inventory_and_git_objects_reject_tampering(self):
+        base = functional.ACTIVATION_BASE
+        source = functional.ACTIVATION_SOURCE
+        oid = memory.prior._blob(memory.byok._disk(source))
+        cases = (
+            ("COMPLETE_UNSTAGED", ("cat-file", "commit", base), b"x", "commit object mismatch"),
+            ("COMPLETE_UNSTAGED", ("show", base + ":" + functional.SELF), b"x",
+             "Immutable Phase 9 historical fixture blob changed"),
+            ("COMPLETE_UNSTAGED", UNTRACKED, b"extra.py\0", "activation unexpected Git inventory"),
+            ("COMPLETE_UNSTAGED", UNTRACKED, b"nayeon/Memory/alias.py\0", "Aliased 8.37 Git path"),
+            ("COMPLETE_UNSTAGED", IGNORED, b"tests/__pycache__/loader.pyc\0", "activation unexpected Git inventory"),
+            ("EXACT_STAGED", ("cat-file", "blob", oid), b"x", "activation Git blob byte mismatch"),
+        )
+        for state, query, suffix, message in cases:
+            reached = []
+
+            def corrupt(args, raw):
+                if args == query:
+                    reached.append(args)
+                    return raw + suffix
+                return raw
+
+            with self.subTest(query=query, suffix=suffix), candidate(state, activation=True, transform=corrupt):
+                with self.assertRaisesRegex(AssertionError, message):
+                    memory.assert_phase9_integrity()
+            self.assertEqual(reached, [query])
+
+    def test_successor_raw_deltas_reject_rename_status(self):
+        for state in memory.STATES:
+            reached = []
+
+            def corrupt(args, raw):
+                if state == "EXACT_CHILD":
+                    match = (args[:-1] == memory.RAW + (functional.ACTIVATION_BASE,))
+                else:
+                    query = memory.RAW if state == "COMPLETE_UNSTAGED" else memory.RAW + ("--cached",)
+                    match = args == query
+                if match:
+                    reached.append(args)
+                    self.assertIn(b" M\0", raw)
+                    return raw.replace(b" M\0", b" R100\0", 1)
+                return raw
+
+            message = "Untrusted 8.37 disk delta" if state == "COMPLETE_UNSTAGED" else "raw delta status"
+            with self.subTest(state=state), candidate(state, activation=True, transform=corrupt):
+                with self.assertRaisesRegex(AssertionError, message):
+                    memory.assert_phase9_integrity()
+            self.assertEqual(len(reached), 1)
+
+    def test_even_a_repin_cannot_replace_either_original_prefix(self):
+        disk = memory.byok._disk
+        for target in (functional.SELF, memory.SELF):
+            changed = b"# replaced historical witness\n" + disk(target)
+            if target == functional.SELF:
+                start, end = functional._ACTIVATION_SELF_PIN.search(changed).span(1)
+                pin = hashlib.sha256(changed[:start] + b"0" * 64 + changed[end:]).hexdigest()
+                changed = changed[:start] + pin.encode("ascii") + changed[end:]
+            else:
+                pin = hashlib.sha256(changed).hexdigest()
+            with self.subTest(target=target), mock.patch.dict(functional.ACTIVATION_SHA256, {target: pin}), \
+                    mock.patch.object(memory.byok, "_disk", side_effect=lambda path:
+                                      changed if path == target else disk(path)):
+                with self.assertRaisesRegex(AssertionError, "activation verifier prefix mismatch: " + re.escape(target)):
+                    memory.assert_phase9_integrity()
+
+    def test_successor_self_pin_checks_literal_and_rejects_duplicates(self):
+        raw = memory.byok._disk(functional.SELF)
+        functional._check_activation_pin(functional.SELF, raw)
+        marker = functional._ACTIVATION_SELF_PIN.search(raw)
+        start, end = marker.span(1)
+        for bad in (raw[:start] + b"0" * 64 + raw[end:], raw + b"\n" + marker[0] + b"\n"):
+            with self.assertRaisesRegex(AssertionError, "activation self pin literal mismatch"):
+                functional._check_activation_pin(functional.SELF, bad)
+        with self.assertRaisesRegex(AssertionError, "activation candidate byte mismatch"):
+            functional._check_activation_pin(functional.SELF, raw + b"\r\n")
+
+    def test_presentation_scan_rejects_invalid_successor_source_before_using_legacy_exception(self):
+        boundary = presentation.PresentationViewBoundaryTests()
+        disk = memory.byok._disk
+        source = functional.ACTIVATION_SOURCE
+        reads = []
+
+        def changed(path):
+            raw = disk(path)
+            if path == source:
+                reads.append(path)
+                if len(reads) == 2:
+                    return raw + b"\nfrom nayeon.config import view as projector\n"
+            return raw
+
+        with mock.patch.object(memory.byok, "_disk", changed):
+            with self.assertRaisesRegex(AssertionError, "activation candidate byte mismatch: " + re.escape(source)):
+                boundary.test_view_has_zero_production_consumers()
+        self.assertEqual(reads, [source, source])
 
 
 if __name__ == "__main__":

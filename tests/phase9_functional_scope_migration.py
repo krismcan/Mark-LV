@@ -222,3 +222,152 @@ def assert_functional_integrity():
         if git("cat-file", "blob", index[path][1]) != raw:
             raise AssertionError("Phase 9 functional Git blob byte mismatch: " + path)
     return state
+
+
+# Keep the closed-gate verifier callable for authenticated historical replay.
+_assert_functional_historical = assert_functional_integrity
+
+ACTIVATION_BASE = "2f04cf16385e8bbe0ab15c840791c033be78b8cd"
+ACTIVATION_BASE_TREE = "ab49f6d5b902b261a95cb4a86e01ba591db9663c"
+ACTIVATION_SOURCE = "nayeon/desktop_alpha/memory_application_composition.py"
+ACTIVATION_MODIFIED = frozenset({
+    ACTIVATION_SOURCE,
+    "tests/test_personal_memory_application.py",
+    SELF,
+    memory.SELF,
+    "tests/test_phase9_functional_scope_integrity.py",
+    "tests/test_presentation_configuration_view.py",
+})
+ACTIVATION_SELF_SHA256 = "d0c74fad5777e16e308dfe9744f582b50f7fdd6476d7cfda8b57771cf72cdffa"
+_ACTIVATION_SELF_PIN = re.compile(rb'^ACTIVATION_SELF_SHA256 = "([0-9a-f]{64})"$', re.MULTILINE)
+ACTIVATION_SHA256 = {
+    ACTIVATION_SOURCE: "5d21793672fbc0e2707a6db65f19487bcf8795f1879ba3705d266985a354e2a5",
+    "tests/test_personal_memory_application.py": "c2ccda6516669be1ce2299cd218568b28b31e8642228beb87e4dc8ca22fa1d1d",
+    SELF: ACTIVATION_SELF_SHA256,
+    memory.SELF: "2270fe91560391ee6d3819704b90478e52fda17210e9255d09c4384982fb3d47",
+    "tests/test_phase9_functional_scope_integrity.py": "30a60dd3e8782a3e91d2bdfaec64254e1a9472f3cf93594459794159e6a80a8b",
+    "tests/test_presentation_configuration_view.py": "f77c4962704e9f43fa73b8f35449570e2d1f9b164267deb508d04ad20f8abc95",
+}
+
+
+def _check_activation_pin(path, raw):
+    pin = ACTIVATION_SHA256[path]
+    if path == SELF:
+        matches = list(_ACTIVATION_SELF_PIN.finditer(raw))
+        if len(matches) != 1 or matches[0][1] != pin.encode("ascii"):
+            raise AssertionError("Phase 9 activation self pin literal mismatch")
+        start, end = matches[0].span(1)
+        raw = raw[:start] + b"0" * 64 + raw[end:]
+    if hashlib.sha256(raw).hexdigest() != pin:
+        raise AssertionError("Phase 9 activation candidate byte mismatch: " + path)
+
+
+def check_live_source_pin(path, raw):
+    if path == ACTIVATION_SOURCE:
+        _check_activation_pin(path, raw)
+    else:
+        _check_pin(path, raw, FUNCTIONAL_SHA256[path])
+
+
+def _activation_baseline():
+    if memory._commit(ACTIVATION_BASE) != (ACTIVATION_BASE_TREE, [PARENT]):
+        raise AssertionError("Phase 9 closed-gate commit tree or parent mismatch")
+    parent = _parent_tree()
+    baseline = memory._tree(ACTIVATION_BASE_TREE)
+    changed = {path for path in parent if parent[path] != baseline.get(path)}
+    if (baseline.keys() != parent.keys() | ADDED or changed != MODIFIED
+            or any(baseline[path][0] != "100644" for path in ADDED | MODIFIED)):
+        raise AssertionError("Phase 9 closed-gate baseline manifest mismatch")
+    memory._raw_delta(memory._git(*memory.RAW, PARENT, ACTIVATION_BASE), parent, baseline,
+                      ADDED, MODIFIED)
+    return baseline
+
+
+def assert_functional_integrity():
+    """Prove the exact controlled candidate in one of the three review topologies."""
+    git, prior = memory._git, memory.prior
+    head = _checkout_head()
+    baseline = _activation_baseline()
+    committed = baseline
+    if head != ACTIVATION_BASE:
+        tree, parents = memory._commit(head)
+        if parents != [ACTIVATION_BASE]:
+            raise AssertionError("Phase 9 activation expected a sole direct child")
+        committed = memory._tree(tree)
+    for ancestor in (*PROTECTED_ANCESTORS, ACTIVATION_BASE):
+        if git("merge-base", "--is-ancestor", ancestor, head) != b"":
+            raise AssertionError("Unexpected Phase 9 activation ancestry output: " + ancestor)
+    if (ACTIVATION_SHA256.keys() != ACTIVATION_MODIFIED or len(ACTIVATION_MODIFIED) != 6
+            or any(baseline.get(path, ("",))[0] != "100644" for path in ACTIVATION_MODIFIED)
+            or any(type(pin) is not str or not re.fullmatch(r"[0-9a-f]{64}", pin) or pin == "0" * 64
+                   for pin in ACTIVATION_SHA256.values())):
+        raise AssertionError("Phase 9 activation unapproved or unfinalized manifest")
+
+    index = prior._index()
+    memory._index_flags(index)
+    untracked = prior._others("--exclude-standard")
+    ignored = prior._others("--ignored", "--exclude-standard")
+    prior._canonical_paths(committed.keys() | index.keys() | untracked | ignored | baseline.keys())
+    if ignored or untracked:
+        raise AssertionError("Phase 9 activation unexpected Git inventory")
+    memory._disk_inventory(baseline)
+
+    expected = dict(baseline)
+    staged_bytes = {}
+    for path in sorted(ACTIVATION_MODIFIED):
+        raw = memory.byok._disk(path)
+        _check_activation_pin(path, raw)
+        if path in {SELF, memory.SELF}:
+            preimage = memory.verified_fixture_blob(git, ACTIVATION_BASE, baseline, path)
+            _check_pin(path, preimage, TEST_SHA256[path])
+            if not raw.startswith(preimage):
+                raise AssertionError("Phase 9 activation verifier prefix mismatch: " + path)
+        expected[path] = ("100644", prior._blob(raw))
+        if expected[path] == baseline[path]:
+            raise AssertionError("Phase 9 activation missing modification: " + path)
+        staged_bytes[path] = raw
+
+    closed_gate_pins = {**FUNCTIONAL_SHA256, **TEST_SHA256}
+    for path, entry in baseline.items():
+        if path in ACTIVATION_MODIFIED:
+            continue
+        if committed.get(path) != entry or index.get(path) != entry:
+            error = AssertionError("Phase 9 functional frozen commit or index changed: " + path)
+            if path == "nayeon/desktop_alpha/window.py" and committed.get(path) == entry:
+                raise AssertionError("Frozen BYOK A historical file modified") from error
+            raise error
+        if path in closed_gate_pins:
+            raw = memory.byok._disk(path)
+            _check_pin(path, raw, closed_gate_pins[path])
+        elif path in memory.byok.ENVELOPE:
+            raw = memory.byok._disk(path)
+            if prior._blob(raw) != entry[1]:
+                raise AssertionError("BYOK B candidate byte mismatch: " + path)
+        else:
+            raw = prior._frozen(path)
+        if prior._blob(raw) != entry[1]:
+            raise AssertionError("Phase 9 frozen disk bytes modified: " + path)
+
+    raw_work = git(*memory.RAW)
+    raw_index = git(*memory.RAW, "--cached")
+    if head == ACTIVATION_BASE and index == baseline:
+        if raw_index:
+            raise AssertionError("Phase 9 activation inconsistent unstaged index")
+        prior._raw_work(raw_work, index, changed=ACTIVATION_MODIFIED)
+        return "COMPLETE_UNSTAGED"
+    if index != expected:
+        raise AssertionError("Phase 9 activation partial stage or extra inventory")
+    prior._raw_work(raw_work, index, changed=set())
+    if head == ACTIVATION_BASE:
+        memory._raw_delta(raw_index, baseline, expected, frozenset(), ACTIVATION_MODIFIED)
+        state = "EXACT_STAGED"
+    else:
+        if committed != expected or raw_index:
+            raise AssertionError("Phase 9 activation unapproved child inventory or index")
+        memory._raw_delta(git(*memory.RAW, ACTIVATION_BASE, head), baseline, expected,
+                          frozenset(), ACTIVATION_MODIFIED)
+        state = "EXACT_CHILD"
+    for path, raw in staged_bytes.items():
+        if git("cat-file", "blob", index[path][1]) != raw:
+            raise AssertionError("Phase 9 activation Git blob byte mismatch: " + path)
+    return state
