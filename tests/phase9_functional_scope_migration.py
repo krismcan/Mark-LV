@@ -371,3 +371,12 @@ def assert_functional_integrity():
         if git("cat-file", "blob", index[path][1]) != raw:
             raise AssertionError("Phase 9 activation Git blob byte mismatch: " + path)
     return state
+
+
+_assert_activation_historical = assert_functional_integrity
+
+
+def assert_functional_integrity():
+    from tests.phase9_conversation_scope_migration import assert_conversation_integrity
+
+    return assert_conversation_integrity()

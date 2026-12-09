@@ -493,3 +493,37 @@ def assert_live_head(testcase, state):
                              f"{head} {ACTIVATION_BASE}\n".encode("ascii"))
     else:
         testcase.assertEqual(head, ACTIVATION_BASE)
+
+
+_assert_activation_live_head = assert_live_head
+
+
+def assert_live_head(testcase, state):
+    if _git("branch", "--show-current") != (BRANCH + "\n").encode("ascii"):
+        return _assert_activation_live_head(testcase, state)
+
+    from tests.phase9_conversation_scope_migration import PARENT
+
+    verified = assert_phase9_integrity()
+    testcase.assertTrue(type(verified) is str and verified in STATES)
+    testcase.assertEqual(verified, state)
+    head = byok._oid("rev-parse", "HEAD")
+    if state == "EXACT_CHILD":
+        testcase.assertEqual(_git("rev-list", "--parents", "-n", "1", head),
+                             f"{head} {PARENT}\n".encode("ascii"))
+    else:
+        testcase.assertEqual(head, PARENT)
+
+
+def project_memory_sources(actual):
+    from tests.phase9_conversation_scope_migration import MEMORY_SOURCES as added
+    from tests.phase9_functional_scope_migration import MEMORY_SOURCES as previous
+
+    if type(actual) is not set or any(type(path) is not str for path in actual):
+        raise AssertionError("Untrusted Phase 9 inventory")
+    approved = added | previous
+    if actual & approved:
+        state = assert_phase9_integrity()
+        if type(state) is not str or state not in STATES:
+            raise AssertionError("Unadmitted Phase 9 Memory projection")
+    return actual - approved

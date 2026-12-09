@@ -320,6 +320,16 @@ class OfflineConversationSession:
             if self._busy is ticket:
                 self._busy = None
 
+    def _commit_with_memory(self, root: object, pane: ConversationView, ticket: OfflineSubmission,
+                            context) -> tuple[OfflineCommit, int]:
+        """Accept the root's reviewed data for this exact local submission."""
+        from nayeon.memory.conversation_context import _OfflineMemoryContext
+
+        if type(context) is not _OfflineMemoryContext:
+            raise SessionRefused(RefusalCode.AUTHORITY)
+        accepted_items = context.item_count()
+        return self.commit_submission(root, pane, ticket), accepted_items
+
     def submit(self, root: object, pane: ConversationView, candidate: str) -> OfflineCommit:
         """Synchronous convenience path through the exact same ticket lifecycle."""
         ticket = self.issue_submission(root, pane, candidate)

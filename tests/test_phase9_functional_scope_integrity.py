@@ -8,12 +8,14 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from tests import phase9_conversation_scope_migration as successor
 from tests import phase9_functional_scope_migration as functional
 from tests import phase9_memory_scope_migration as memory
 from tests import phase_8_30_scope_migration as legacy
 from tests import phase_8_36_scope_migration as phase836
 from tests import phase_8_37_scope_migration as phase837
 from tests.test_phase8_byok_b_scope_integrity import delta, inventory
+from tests.test_phase9_memory_scope_integrity import historical_disk
 from tests import test_presentation_configuration_view as presentation
 
 
@@ -29,15 +31,22 @@ ANCESTRY_QUERY = ("merge-base", "--is-ancestor")
 
 
 @contextmanager
-def candidate(state, *, transform=None, omit_stage=None, parents=None, activation=False):
+def candidate(state, *, transform=None, omit_stage=None, parents=None, activation=False,
+              conversation=False):
     """Supply synthetic topology records with authenticated history and exact bytes."""
     actual = legacy._git
     disk = memory.byok._disk
     qualified = memory._tree(functional.ACTIVATION_BASE_TREE)
-    if activation:
+    if conversation:
+        parent, base = successor.PARENT, memory._tree(successor.PARENT_TREE)
+        added, modified = successor.ADDED, successor.MODIFIED
+        raw = {path: disk(path) for path in added | modified}
+    elif activation:
         parent, base = functional.ACTIVATION_BASE, qualified
         added, modified = frozenset(), functional.ACTIVATION_MODIFIED
-        raw = {path: disk(path) for path in modified}
+        published = memory._tree(successor.PARENT_TREE)
+        raw = {path: memory.verified_fixture_blob(actual, successor.PARENT, published, path)
+               for path in modified}
     else:
         parent, base = functional.PARENT, memory._tree(functional.PARENT_TREE)
         added, modified = functional.ADDED, functional.MODIFIED
@@ -68,7 +77,7 @@ def candidate(state, *, transform=None, omit_stage=None, parents=None, activatio
         calls.append(args)
         if args in (HEAD, BRANCH_REF):
             value = (head + "\n").encode("ascii")
-        elif (args[:2] == ANCESTRY_QUERY and args[2] in (*ANCESTORS, parent)
+        elif (args[:2] == ANCESTRY_QUERY and args[2] in (*ANCESTORS, functional.ACTIVATION_BASE, parent)
               and args[3:] == (child,) and parent_headers == [parent]):
             # The synthetic commit has this sole parent. Ask real Git about
             # that parent's graph so a missing protected ancestor still fails.
@@ -105,11 +114,18 @@ def candidate(state, *, transform=None, omit_stage=None, parents=None, activatio
 
     with ExitStack() as stack:
         stack.enter_context(mock.patch.object(legacy, "_git", side_effect=git))
-        if not activation:
-            stack.enter_context(mock.patch.object(memory.byok, "_disk", side_effect=lambda path:
-                                                  raw[path] if path in raw else disk(path)))
+        if not conversation:
+            snapshot_commit, snapshot_tree = (
+                (successor.PARENT, published) if activation else (functional.ACTIVATION_BASE, qualified)
+            )
+            preimages = {
+                path: memory.verified_fixture_blob(actual, snapshot_commit, snapshot_tree, path)
+                for path in (successor.MODIFIED & snapshot_tree.keys()) - raw.keys()
+            }
+            stack.enter_context(historical_disk(preimages | raw, successor.ADDED))
             stack.enter_context(mock.patch.object(functional, "assert_functional_integrity",
-                                                  functional._assert_functional_historical))
+                functional._assert_activation_historical if activation
+                else functional._assert_functional_historical))
         yield calls, child
 
 
@@ -313,6 +329,7 @@ class Phase9FunctionalScopeTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "unexpected disk inventory: nayeon/" + name):
                     memory.assert_phase9_integrity()
 
+    @candidate("COMPLETE_UNSTAGED")
     def test_projection_preserves_entrypoints_and_older_routes_reread_them(self):
         projected = set(functional.MEMORY_SOURCES)
         self.assertEqual(len(projected - memory.MEMORY_SOURCES), 12)
@@ -408,6 +425,7 @@ class Phase9FunctionalScopeTests(unittest.TestCase):
                 proof.assert_called_once_with()
                 scan.assert_not_called()
 
+    @candidate("COMPLETE_UNSTAGED")
     def test_presentation_view_exception_refuses_changed_bytes_and_unknown_path(self):
         boundary = presentation.PresentationViewBoundaryTests()
         relative = "nayeon/memory/windows_journal_protection.py"
@@ -517,6 +535,7 @@ class Phase9ActivationScopeTests(unittest.TestCase):
                     memory.assert_phase9_integrity()
             self.assertEqual(len(reached), 1)
 
+    @candidate("COMPLETE_UNSTAGED", activation=True)
     def test_even_a_repin_cannot_replace_either_original_prefix(self):
         disk = memory.byok._disk
         for target in (functional.SELF, memory.SELF):
@@ -533,6 +552,7 @@ class Phase9ActivationScopeTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "activation verifier prefix mismatch: " + re.escape(target)):
                     memory.assert_phase9_integrity()
 
+    @candidate("COMPLETE_UNSTAGED", activation=True)
     def test_successor_self_pin_checks_literal_and_rejects_duplicates(self):
         raw = memory.byok._disk(functional.SELF)
         functional._check_activation_pin(functional.SELF, raw)
@@ -544,6 +564,7 @@ class Phase9ActivationScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "activation candidate byte mismatch"):
             functional._check_activation_pin(functional.SELF, raw + b"\r\n")
 
+    @candidate("COMPLETE_UNSTAGED", activation=True)
     def test_presentation_scan_rejects_invalid_successor_source_before_using_legacy_exception(self):
         boundary = presentation.PresentationViewBoundaryTests()
         disk = memory.byok._disk

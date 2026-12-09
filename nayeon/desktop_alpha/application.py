@@ -39,6 +39,11 @@ from nayeon.desktop_alpha.reply_owner import ReplyOwner
 _REPLY_LIFETIMES = {}
 
 
+def _create_conversation_memory(root):
+    """Default desktop composition has no retrieval permission or read custody."""
+    return None
+
+
 class _Page(Enum):
     CONVERSATION = "conversation"
     SETTINGS = "settings"
@@ -108,6 +113,7 @@ class OfflineWorkspaceApplication:
         self._published_document = PresentationConfigurationDocumentV1()
         self._memory_ready = False
         self._memory = _create_memory_application(root, is_idle=self._memory_current)
+        self._conversation_memory = _create_conversation_memory(root)
         root.title("Nayeon | Offline Preview")
         root.geometry("860x680")
         root.minsize(680, 600)
@@ -271,6 +277,7 @@ class OfflineWorkspaceApplication:
 
     def _conversation_reply(self, view, token, generation):
         self._require_creator_thread()
+        self._revoke_conversation_memory(view)
         if (self._reply_busy or self._busy or self._reply_closing
                 or self._reply_owner.has_worker or self._reply_owner.poisoned):
             return
@@ -409,6 +416,7 @@ class OfflineWorkspaceApplication:
 
     def _before_conversation_destroy(self, view, token, generation):
         self._require_creator_thread()
+        self._revoke_conversation_memory(view)
         if (self._active_view is not view or self._active_token is not token
                 or self._generation != generation):
             return True
@@ -523,8 +531,14 @@ class OfflineWorkspaceApplication:
                     and self._generation == generation and not self._closed):
                 self._show(page)
 
+    def _revoke_conversation_memory(self, pane=None, *, clear_ui=True, detach=False):
+        owner = getattr(self, "_conversation_memory", None)
+        if owner is not None:
+            owner.revoke(pane, clear_ui=clear_ui, detach=detach)
+
     def _revoke_conversation_view(self, *, clear_ui=True) -> None:
         self._require_creator_thread()
+        self._revoke_conversation_memory(clear_ui=clear_ui, detach=True)
         if clear_ui:
             self._completion.cancel()
         ui, token, generation = self._active_view, self._active_token, self._generation
@@ -568,6 +582,7 @@ class OfflineWorkspaceApplication:
     def _root_destroyed(self, event) -> None:
         self._require_creator_thread()
         if event.widget is self.root:
+            self._revoke_conversation_memory(clear_ui=False, detach=True)
             self._memory.revoke(destroy=False)
             self._retire_connection(destroy=False)
             self._reply_serial += 1
@@ -587,6 +602,7 @@ class OfflineWorkspaceApplication:
 
     def close(self) -> None:
         self._require_creator_thread()
+        self._revoke_conversation_memory(detach=True)
         self._retire_connection()
         if self._closed and not self._reply_owner.has_worker:
             return
@@ -712,6 +728,7 @@ class OfflineWorkspaceApplication:
 
     def _show(self, page: _Page) -> None:
         self._require_creator_thread()
+        self._revoke_conversation_memory()
         memory_transition = self._memory.transitioning
         self._memory.revoke()
         if memory_transition:
@@ -789,6 +806,9 @@ class OfflineWorkspaceApplication:
                     self._conversation_root, object())
             view.pack(fill="both", expand=True)
             if page is _Page.CONVERSATION and self._current(view, token, generation):
+                memory = getattr(self, "_conversation_memory", None)
+                if memory is not None:
+                    memory.attach(self, view, token, generation)
                 view.render(self._conversation.snapshot)
             if page is _Page.SETTINGS:
                 self._load_settings(view, token, generation)
@@ -854,8 +874,13 @@ class OfflineWorkspaceApplication:
                 return False
         return True
 
-    def _conversation_send(self, view, token, generation) -> None:
+    def _conversation_send(self, view, token, generation, *, memory_review=None) -> None:
         self._require_creator_thread()
+        if memory_review is None:
+            self._revoke_conversation_memory(view)
+        elif (self._conversation_memory is None
+              or not self._conversation_memory.claim_confirmation(view, memory_review)):
+            return
         destroy_save = self._reply_destroy_save
         safe_destroy_save = (
             self._reply_busy and destroy_save is not None
@@ -897,6 +922,9 @@ class OfflineWorkspaceApplication:
         current = lambda: self._conversation_current(view, token, generation, authority)
         try:
             candidate = view.entry.get()
+            if memory_review is not None and (
+                    not view._cancel_request_review() or view.entry.get() != candidate):
+                return
             if not current():
                 return
             ticket = conversation.issue_submission(root, authority, candidate)
@@ -920,18 +948,22 @@ class OfflineWorkspaceApplication:
                     self._reply_busy = True
             # current() itself can reenter Tk. Recheck exact pure identities
             # after it returns, with no further UI seam before owner commit.
-            if (not current() or self._conversation is not conversation
-                    or self._conversation_root is not root
-                    or self._reply_owner is not reply_owner
-                    or self._conversation_view is not authority
-                    or self._active_view is not view or self._active_token is not token
-                    or self._generation != generation or self._closed
-                    or not self._root_alive or self._reply_closing
-                    or conversation.snapshot is not before
-                    or self._reply_serial != serial
-                    or self._reply_navigation is not None):
+            def commit_current():
+                return (self._conversation is conversation and self._conversation_root is root
+                        and self._reply_owner is reply_owner and self._conversation_view is authority
+                        and self._active_view is view and self._active_token is token
+                        and self._generation == generation and not self._closed
+                        and self._root_alive and not self._reply_closing
+                        and conversation.snapshot is before and self._reply_serial == serial
+                        and self._reply_navigation is None)
+
+            if not current() or not commit_current():
                 return
-            result = conversation.commit_submission(root, authority, ticket)
+            if memory_review is None:
+                result = conversation.commit_submission(root, authority, ticket)
+            else:
+                result, accepted_items, cleanup_verified = self._conversation_memory.consume(
+                    view, memory_review, conversation, root, authority, ticket, commit_current)
             if self._reply_binding is not None:
                 self._reply_notice(REPLY_DRAINING if self._reply_owner.has_worker else REPLY_CANCELLED)
             self._completion.cancel()
@@ -953,6 +985,12 @@ class OfflineWorkspaceApplication:
             if current():
                 view.render(result.snapshot)
             if current():
+                if memory_review is not None:
+                    status = f"Saved locally with {accepted_items} Memory excerpt(s). No AI or provider use."
+                    if not cleanup_verified:
+                        status = "Saved locally. Memory custody cleanup could not be verified."
+                    view.show_status(status)
+                    return
                 # Preserve the synchronous offline-save display boundary and
                 # its historical fault tests before requesting any simulation.
                 view.show_status("Saved in this session only. No AI request or action was performed.")
@@ -981,6 +1019,10 @@ class OfflineWorkspaceApplication:
             if completion_attempted:
                 self._completion.publication_failed()
             if current():
+                if memory_review is not None:
+                    self._reset_status(view, token, generation,
+                        "Memory submission could not be verified. Check session history before retrying.")
+                    return
                 self._reset_status(view, token, generation,
                     "Display unavailable. No AI request or action was performed. Reopen Conversation.")
         finally:
@@ -1017,6 +1059,7 @@ class OfflineWorkspaceApplication:
 
     def _conversation_review(self, view, token, generation, operation) -> None:
         self._require_creator_thread()
+        self._revoke_conversation_memory(view)
         if not self._current(view, token, generation):
             return
         if self._busy:
@@ -1056,6 +1099,7 @@ class OfflineWorkspaceApplication:
 
     def _conversation_reset(self, view, token, generation, authority, review, confirm) -> None:
         self._require_creator_thread()
+        self._revoke_conversation_memory(view)
         current = lambda: self._conversation_current(view, token, generation, authority)
         if not current():
             return

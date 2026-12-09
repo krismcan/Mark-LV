@@ -54,39 +54,18 @@ _RECOVERY = {operation: _capability(f"recovery.readback.{operation.value}", conf
 _PRESS_NS = 5_000_000_000
 
 
-class _LocalMemoryAdmission:
-    """Keep the local-only policy and one-use widget receipts inside one root."""
+class _LocalMemoryActivation:
+    """One-use widget receipts owned by one creator thread and Tk root."""
 
     def __init__(self, root, *, clock):
         self._root = root
         self._creator = current_thread()
         self._clock = clock
-        self._permissions = PermissionService(default_allowed=False)
-        for capability in (*_OPERATIONS.values(), _DISCOVERY, _PROVISION, *_RECOVERY.values()):
-            self._permissions.grant(capability.name)
-        self._policy = PolicyService(self._permissions)
         self._receipt = None
 
     def _thread(self):
         if current_thread() is not self._creator:
             raise RuntimeError("WRONG_THREAD")
-
-    def permits(self, request) -> bool:
-        self._thread()
-        if type(request) is Operation:
-            capability = _OPERATIONS[request]
-        elif request is _DISCOVER_RECOVERY:
-            capability = _DISCOVERY
-        elif request is _REVIEW_PROVISIONING or type(request) is _ProvisioningReview:
-            capability = _PROVISION
-        elif type(request) is _RecoveryReview and type(request.operation) is Operation:
-            capability = _RECOVERY.get(request.operation)
-        else:
-            return False
-        if capability is None:
-            return False
-        expected = PolicyAction.CONFIRM if capability.requires_confirmation else PolicyAction.ALLOW
-        return self._policy.evaluate(capability).action is expected
 
     def consume(self, receipt, widget) -> bool:
         self._thread()
@@ -157,3 +136,31 @@ class _LocalMemoryAdmission:
             widget.bind(f"<KeyRelease-{key}>", lambda event, key=key: finish(event, key))
         for sequence in ("<FocusOut>", "<Unmap>", "<Destroy>"):
             widget.bind(sequence, reset, add="+")
+
+
+class _LocalMemoryAdmission(_LocalMemoryActivation):
+    """Local-only permissions for Memory management."""
+
+    def __init__(self, root, *, clock):
+        super().__init__(root, clock=clock)
+        self._permissions = PermissionService(default_allowed=False)
+        for capability in (*_OPERATIONS.values(), _DISCOVERY, _PROVISION, *_RECOVERY.values()):
+            self._permissions.grant(capability.name)
+        self._policy = PolicyService(self._permissions)
+
+    def permits(self, request) -> bool:
+        self._thread()
+        if type(request) is Operation:
+            capability = _OPERATIONS[request]
+        elif request is _DISCOVER_RECOVERY:
+            capability = _DISCOVERY
+        elif request is _REVIEW_PROVISIONING or type(request) is _ProvisioningReview:
+            capability = _PROVISION
+        elif type(request) is _RecoveryReview and type(request.operation) is Operation:
+            capability = _RECOVERY.get(request.operation)
+        else:
+            return False
+        if capability is None:
+            return False
+        expected = PolicyAction.CONFIRM if capability.requires_confirmation else PolicyAction.ALLOW
+        return self._policy.evaluate(capability).action is expected

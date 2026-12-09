@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests import phase9_conversation_scope_migration as successor
 from tests import phase9_functional_scope_migration as functional
 from tests import phase9_memory_scope_migration as memory
 from tests import phase_8_30_scope_migration as legacy
@@ -24,6 +25,26 @@ FLAG_QUERY = ("ls-files", "--debug", "--sparse", "-z")
 
 
 @contextmanager
+def historical_disk(preimages, additions):
+    """Expose only authenticated overrides and hide only named later additions."""
+    disk, frozen = memory.byok._disk, memory.prior._frozen
+    iterdir, rglob, read_bytes = Path.iterdir, Path.rglob, Path.read_bytes
+    later = {memory.ROOT / path for path in additions}
+    by_path = {memory.ROOT / path: data for path, data in preimages.items()}
+    with mock.patch.object(memory.byok, "_disk", side_effect=lambda path:
+                           preimages[path] if path in preimages else disk(path)), \
+            mock.patch.object(memory.prior, "_frozen", side_effect=lambda path:
+                              preimages[path] if path in preimages else frozen(path)), \
+            mock.patch.object(Path, "iterdir", lambda directory:
+                              (entry for entry in iterdir(directory) if entry not in later)), \
+            mock.patch.object(Path, "rglob", lambda directory, *args, **kwargs:
+                              (entry for entry in rglob(directory, *args, **kwargs) if entry not in later)), \
+            mock.patch.object(Path, "read_bytes", lambda path:
+                              by_path[path] if path in by_path else read_bytes(path)):
+        yield
+
+
+@contextmanager
 def candidate(state, *, change=None, partial=False, parents=None):
     """Replay 49fb + the original 25 approved bytes from the verified d0e52 tree."""
     actual = legacy._git
@@ -31,9 +52,10 @@ def candidate(state, *, change=None, partial=False, parents=None):
     base = memory._tree(memory.DEVELOPMENT[-1][1])
     preimages = {
         path: memory.verified_fixture_blob(actual, functional.PARENT, expected, path)
-        for path in functional.MODIFIED
+        for path in functional.MODIFIED | (successor.MODIFIED & expected.keys())
     }
-    memory._disk_inventory(expected.keys() | functional.ADDED)
+    with historical_disk({}, successor.ADDED):
+        memory._disk_inventory(expected.keys() | functional.ADDED)
     tree = memory._tree_oid(expected)
     parent_headers = [memory.CHECKPOINT] if parents is None else parents
     payload = (f"tree {tree}\n" + "".join(f"parent {p}\n" for p in parent_headers)
@@ -86,21 +108,9 @@ def candidate(state, *, change=None, partial=False, parents=None):
             value = actual(*args)
         return change(args, value) if change else value
 
-    disk = memory.byok._disk
-    iterdir = Path.iterdir
-    later_additions = {memory.ROOT / path for path in functional.ADDED}
-
-    def historical_entries(directory):
-        # Only the later additions disappear in the historical fixture.
-        # lstat and the original full disk checker still run on each entry.
-        return (entry for entry in iterdir(directory) if entry not in later_additions)
-
     with ExitStack() as stack:
         stack.enter_context(mock.patch.object(legacy, "_git", side_effect=git))
-        stack.enter_context(mock.patch.object(
-            memory.byok, "_disk", side_effect=lambda path:
-            preimages[path] if path in preimages else disk(path)))
-        stack.enter_context(mock.patch.object(Path, "iterdir", historical_entries))
+        stack.enter_context(historical_disk(preimages, functional.ADDED | successor.ADDED))
         stack.enter_context(mock.patch.object(
             memory, "assert_phase9_integrity", memory._assert_phase9_historical))
         stack.enter_context(mock.patch.object(
@@ -311,7 +321,9 @@ class Phase9MemoryScopeTests(unittest.TestCase):
         preimage = memory.verified_fixture_blob(memory._git, functional.PARENT, predecessor, view_test)
         self.assertEqual(memory.byok._disk(view_test), preimage)
         self.assertEqual(hashlib.sha256(preimage).hexdigest(), memory.CANDIDATE_SHA256[view_test])
-        self.assertNotEqual((memory.ROOT / view_test).read_bytes(), preimage)
+        published = memory._tree(successor.PARENT_TREE)
+        live = memory.verified_fixture_blob(memory._git, successor.PARENT, published, view_test)
+        self.assertNotEqual(live, preimage)
 
         root = memory.ROOT / "nayeon"
         sources = {memory.ROOT / path: path for path in predecessor
